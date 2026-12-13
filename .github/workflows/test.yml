@@ -36,7 +36,7 @@ jobs:
 
       - name: Point workspace at local noui
         run: |
-          printf "{\n  noui: './noui-src'\n}\n" > .workspace.noml
+          printf "{\n  noui: './noui-src/noui'\n}\n" > .workspace.noml
           cat .workspace.noml
 
       - name: Install LLVM + SDL3 + TTF (brew)
@@ -52,7 +52,7 @@ jobs:
 
       - name: Build shims
         run: |
-          cd noui-src
+          cd noui-src/noui
           NOUI_LLVM_PREFIX=/opt/homebrew/opt/llvm \
           NOUI_SDL3_PREFIX=/opt/homebrew/opt/sdl3 \
           NOUI_SDL3_TTF_PREFIX=/opt/homebrew/opt/sdl3_ttf \
@@ -60,7 +60,7 @@ jobs:
 
       - name: Build GUI (macOS arm64)
         env:
-          NOUI_DIR: ${{ github.workspace }}/noui-src
+          NOUI_DIR: ${{ github.workspace }}/noui-src/noui
         run: |
           mkdir -p dist
           no build -cc ./nocalc/ccwrap.sh -o dist/nocalc nocalc
@@ -72,7 +72,7 @@ jobs:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
           NOUI_MAX_FRAMES: 20
-          NOUI_DIR: ${{ github.workspace }}/noui-src
+          NOUI_DIR: ${{ github.workspace }}/noui-src/noui
         run: |
           for n in 1 7 8 10 11 12; do
             echo "=== SELFTEST $n ==="

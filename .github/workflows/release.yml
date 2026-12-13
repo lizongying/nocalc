@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          printf "{\n  noui: './noui-src'\n}\n" > .workspace.noml
+          printf "{\n  noui: './noui-src/noui'\n}\n" > .workspace.noml
           cat .workspace.noml
           no version
 
@@ -79,14 +79,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NOUI_DIR="$GITHUB_WORKSPACE/noui-src" no pack -o dist/nocalc-ast.zip nocalc
+          NOUI_DIR="$GITHUB_WORKSPACE/noui-src/noui" no pack -o dist/nocalc-ast.zip nocalc
           ls -lh dist/nocalc-ast.zip
 
       - name: Cross-compile 6 platforms (zig + Apple clang)
         shell: bash
         env:
           VER: ${{ steps.ver.outputs.version }}
-          NOUI_DIR: ${{ github.workspace }}/noui-src
+          NOUI_DIR: ${{ github.workspace }}/noui-src/noui
           ZIG: /opt/homebrew/bin/zig
         run: |
           set -euo pipefail
