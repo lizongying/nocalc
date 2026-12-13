@@ -1,0 +1,134 @@
+name: Release
+
+# nocalc release：tag v* 推送或手动触发（可指定 tag 补发/更新资产）。
+# nocalc 是 GUI（noui + SDL3/SDL3_ttf + C shim），不是纯 Nolang 程序，
+# 无法用 build-nolang action 直接交叉。改用 scripts/build-cross.sh：
+#   - macOS runner 原生编 darwin/arm64，其余 5 平台用 zig 交叉
+#   - SDL3/SDL3_ttf/zlib 交叉静态库 + noui C shim，GPU shim 用空桩
+#     （nocalc 走软件后端，GPU 函数不执行，空桩只为满足链接）
+# 产物：6 平台二进制 + Windows 运行时 DLL + nocalc-ast.zip + checksums。
+# tag push 或 workflow_dispatch（可指定 tag 补发）都走这里。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布/更新的 tag（如 v0.1.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout nocalc
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      # nocalc 依赖 noui 的 C shim 源码与 package.noml 的 link-libs，仓库本身只声明
+      # nohub AST 依赖；发布必须拿到源码，故 checkout 到 workspace 内的 noui-src，
+      # 再改写 .workspace.noml 指向它（与本地开发用 ../noui/noui 覆盖同一目的）。
+      - name: Checkout noui (shim sources + link-libs)
+        uses: actions/checkout@v7
+        with:
+          repository: lizongying/noui
+          ref: v0.1.13
+          path: noui-src
+
+      - uses: ./.github/actions/setup-nolang
+        with:
+          version: v0.4.60
+
+      - name: Install LLVM + SDL3 + TTF + zig + cmake
+        run: brew install llvm sdl3 sdl3_ttf zig cmake
+
+      - name: Resolve tag and version
+        id: ver
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::invalid release tag '$TAG' (expected vX.Y.Z)" >&2; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Point workspace at local noui checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf "{\n  noui: './noui-src'\n}\n" > .workspace.noml
+          cat .workspace.noml
+          no version
+
+      - name: Pack AST package (noui resolved from local checkout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NOUI_DIR="$GITHUB_WORKSPACE/noui-src" no pack -o dist/nocalc-ast.zip nocalc
+          ls -lh dist/nocalc-ast.zip
+
+      - name: Cross-compile 6 platforms (zig + Apple clang)
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          NOUI_DIR: ${{ github.workspace }}/noui-src
+          ZIG: /opt/homebrew/bin/zig
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH"
+          chmod +x scripts/build-cross.sh
+          ./scripts/build-cross.sh "$VER" all
+          ls -lh dist
+
+      - name: Stage versioned assets and checksums
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          shopt -s nullglob
+          for f in dist/nocalc-*; do
+            case "$f" in
+              # <tool>-ast.zip 的名字是 no add 的下载地址约定，不能加版本号。
+              *-ast.zip) cp "$f" dist-release/ ;;
+              *.exe)     base=${f##*/}; cp "$f" "dist-release/${base%.exe}-v${VER}.exe" ;;
+              *)         base=${f##*/}; cp "$f" "dist-release/${base}-v${VER}" ;;
+            esac
+          done
+          # Windows 运行时 DLL 按架构附带，供用户放到 exe 旁。
+          cp dist/SDL3-windows-*.dll dist/SDL3_ttf-windows-*.dll dist-release/ 2>/dev/null || true
+          cd dist-release
+          ls -lh
+          shasum -a 256 * > checksums-sha256.txt
+          cat checksums-sha256.txt
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: nocalc-release-assets
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist-release/*

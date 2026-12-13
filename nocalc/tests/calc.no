@@ -1,0 +1,100 @@
+; nocalc 核心语义测试：顺序求值 + 按需括号 + 输入编辑。
+
+# nocalc/src/calc
+
+TEST-OK = true
+
+check = (name str, got bool) {
+    (got) -> {
+        print('ok   {name}')
+    }
+    (! got) -> {
+        print('FAIL {name}')
+        TEST-OK = false
+    }
+}
+
+r1 = calc.op-symbol(calc.OP-ADD) == '+'
+r2 = calc.op-symbol(calc.OP-SUB) == '-'
+r3 = calc.op-symbol(calc.OP-MUL) == '×'
+r4 = calc.op-symbol(calc.OP-DIV) == '÷'
+check('op symbols', r1 && r2 && r3 && r4)
+
+v1, o1 = calc.calc-apply(2.0, calc.OP-ADD, 3.0)
+v2, o2 = calc.calc-apply(v1, calc.OP-MUL, 4.0)
+check('left to right 2+3*4=20', o1 && o2 && v1 == 5.0 && v2 == 20.0)
+
+; 优先级歧义只在「左侧 + / -，当前 × / ÷」时出现
+w1 = calc.calc-needs-parens(calc.OP-ADD, calc.OP-MUL)
+w2 = calc.calc-needs-parens(calc.OP-SUB, calc.OP-DIV)
+w3 = calc.calc-needs-parens(calc.OP-MUL, calc.OP-ADD)
+w4 = calc.calc-needs-parens(calc.OP-ADD, calc.OP-SUB)
+w5 = calc.calc-needs-parens(calc.OP-MUL, calc.OP-DIV)
+w6 = calc.calc-needs-parens(0, calc.OP-MUL)
+check('parens only on precedence clash', w1 && w2 && (! w3) && (! w4) && (! w5) && (! w6))
+
+e1 = calc.calc-combine('2', 0, calc.OP-ADD, '3')
+check('no parens for first op', e1 == '2 + 3')
+
+e2 = calc.calc-combine(e1, calc.OP-ADD, calc.OP-MUL, '4')
+check('parens on + then ×', e2 == '(2 + 3) × 4')
+
+e3 = calc.calc-combine('2 × 3', calc.OP-MUL, calc.OP-ADD, '4')
+check('no parens on × then +', e3 == '2 × 3 + 4')
+
+e4 = calc.calc-combine('2 + 3', calc.OP-ADD, calc.OP-SUB, '4')
+check('no parens on same precedence', e4 == '2 + 3 - 4')
+
+neg = calc.calc-combine('2', 0, calc.OP-ADD, '-3')
+check('negative right operand', neg == '2 + (-3)')
+
+v3, o3 = calc.calc-apply(1.0, calc.OP-DIV, 0.0)
+v4, o4 = calc.calc-apply(8.0, calc.OP-DIV, 2.0)
+check('division by zero', ! o3 && o4 && v4 == 4.0)
+
+d1 = calc.calc-append-digit('0', '5')
+d2 = calc.calc-append-digit('5', '0')
+d3 = calc.calc-append-digit('1.2', '3')
+d4 = calc.calc-append-digit('-0', '5')
+check('digit append', d1 == '5' && d2 == '50' && d3 == '1.23' && d4 == '-5')
+
+p1 = calc.calc-append-dot('12')
+p2 = calc.calc-append-dot('1.2')
+check('decimal point', p1 == '12.' && p2 == '1.2')
+
+n1 = calc.calc-negate('12')
+n2 = calc.calc-negate('-12')
+check('sign toggle', n1 == '-12' && n2 == '12')
+
+b1 = calc.calc-backspace('123')
+b2 = calc.calc-backspace('5')
+b3 = calc.calc-backspace('-')
+check('backspace', b1 == '12' && b2 == '0' && b3 == '0')
+
+pd = calc.calc-pending('2 + 3', calc.OP-ADD, calc.OP-MUL)
+check('pending op follows precedence', pd == '(2 + 3) ×')
+
+pv = calc.calc-combine('2 + 3', calc.OP-ADD, calc.OP-MUL, '4')
+check('preview', pv == '(2 + 3) × 4')
+
+; 嵌套：左侧顶层已是 × 再接 ×，同级不套括号
+e5 = calc.calc-combine(e2, calc.OP-MUL, calc.OP-MUL, '5')
+check('no extra parens on nested same precedence', e5 == '(2 + 3) × 4 × 5')
+
+; 左侧顶层是 × 再接 +，之后又接 ×：整段低优先级左侧要套括号
+e6 = calc.calc-combine('(2 + 3) × 4 + 5', calc.OP-ADD, calc.OP-MUL, '6')
+check('parens around low-precedence left', e6 == '((2 + 3) × 4 + 5) × 6')
+
+; 浮点显示：0.1 + 0.2 不出现 0.30000000000000004
+f1, fok = calc.calc-apply(0.1, calc.OP-ADD, 0.2)
+f2 = calc.calc-num(f1)
+f3 = calc.calc-num(0.0 - f1)
+check('0.1 + 0.2 shows 0.3', fok && f2 == '0.3' && f3 == '-0.3')
+
+(TEST-OK) -> {
+    print('ALL TESTS PASSED')
+}
+(! TEST-OK) -> {
+    print('SOME TESTS FAILED')
+    exit(1)
+}

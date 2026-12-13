@@ -1,0 +1,82 @@
+name: Test
+
+# nocalc 自检：setup-nolang 下载自带 LLVM 的 no（无需 opt/llc），
+# 跑纯逻辑单测 + macOS 原生 GUI 构建 + 端到端 SELFTEST 冒烟。
+# nocalc 依赖 SDL3/noui C shim，故用 macOS runner（brew 提供 LLVM/SDL3/TTF）。
+# 只在分支 / PR / 手动触发：tag push 交给 Release。
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # 固定编译器版本：与 package.noml / release.yml 对齐，保证可复现。
+      - uses: ./.github/actions/setup-nolang
+        with:
+          version: v0.4.60
+
+      # nocalc 的 .workspace.noml 指向同级 noui 源码；CI 里 checkout 到 noui-src
+      # 并改写覆盖文件，让 no 解析 noui 模块 + 拿到 C shim 源码。
+      - name: Checkout noui source
+        uses: actions/checkout@v7
+        with:
+          repository: lizongying/noui
+          ref: v0.1.13
+          path: noui-src
+
+      - name: Point workspace at local noui
+        run: |
+          printf "{\n  noui: './noui-src'\n}\n" > .workspace.noml
+          cat .workspace.noml
+
+      - name: Install LLVM + SDL3 + TTF (brew)
+        run: brew install llvm sdl3 sdl3_ttf
+
+      - name: Verify toolchain
+        run: |
+          /opt/homebrew/opt/llvm/bin/clang --version | head -1
+          no version
+
+      - name: Unit tests
+        run: no test nocalc/tests
+
+      - name: Build shims
+        run: |
+          cd noui-src
+          NOUI_LLVM_PREFIX=/opt/homebrew/opt/llvm \
+          NOUI_SDL3_PREFIX=/opt/homebrew/opt/sdl3 \
+          NOUI_SDL3_TTF_PREFIX=/opt/homebrew/opt/sdl3_ttf \
+            ./build-shims.sh
+
+      - name: Build GUI (macOS arm64)
+        env:
+          NOUI_DIR: ${{ github.workspace }}/noui-src
+        run: |
+          mkdir -p dist
+          no build -cc ./nocalc/ccwrap.sh -o dist/nocalc nocalc
+          file dist/nocalc
+
+      - name: End-to-end SELFTEST smoke
+        # 关键用例：2+3×4、多步括号、清除链、超长滚动、浮点。
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+          NOUI_MAX_FRAMES: 20
+          NOUI_DIR: ${{ github.workspace }}/noui-src
+        run: |
+          for n in 1 7 8 10 11 12; do
+            echo "=== SELFTEST $n ==="
+            no build -cc ./nocalc/ccwrap.sh -ld-SELFTEST=$n -o dist/st$n nocalc
+            ./dist/st$n | tee dist/st$n.out
+            grep -q 'SELFTEST' dist/st$n.out
+          done

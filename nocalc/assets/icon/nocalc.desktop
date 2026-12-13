@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=nocalc
+GenericName=Sequential Calculator
+Comment=从左到右结算的顺序计算器
+Exec=nocalc
+Icon=nocalc
+Terminal=false
+Categories=Utility;Calculator;
+StartupWMClass=nocalc

@@ -1,0 +1,1473 @@
+; ============================================================================
+; nocalc —— 顺序计算器（Nolang + noui）
+;
+; 与传统计算器一致：不按运算符优先级，而是从左到右逐个结算。
+; 每结算一步，算式按从左到右的语义渲染；只有左侧是 + / -、当前是 × / ÷
+; 这类会和普通优先级产生歧义的组合，才给左侧加括号，例如：
+;   2 + 3 × 4 = 20  显示为  (2 + 3) × 4，下面结果行显示  = 20
+;
+; 展示区两行都是「右对齐文本 + 右端透明底复制图标」：上面是算式，
+; 下面是带「= 」的结果，两行的文本右边界落在同一条竖线上；
+; 点图标即可复制（上：算式，下：结果），也可以按 Ctrl/Cmd+C 复制结果。
+; 顶排三个清除键：全清（全归零）、清除（每次清掉一个 token：右操作数 → 运算符 → 左操作数）、
+; 清尾（每次退一格：右操作数末位 → 运算符 → 左操作数末位）；到达完成态后继续按也逐格回退，
+; 不会一次清到头。底排 ± 紧挨 =，不再有复制键。
+; 窗口固定尺寸，we-set-resizable(we.h, 0) 关掉缩放。
+; ============================================================================
+
+# std/fs
+# std/os
+# noui/src/app
+# noui/src/components/core
+# noui/src/components/root
+# noui/src/components/label
+# noui/src/components/button
+# noui/src/components/icon
+# noui/src/components/styled
+# noui/src/components/window-ext
+# noui/src/no-scene
+# /src/calc
+
+; noui shim：void noui_set_cursor(int pointer)
+; pointer=1 用系统小手（链接指针），0 恢复默认箭头；光标由 shim 缓存复用。
+#{c}
+_noui-set-cursor = (pointer i32)
+
+; ---- 窗口图标：FFI 直调 SDL3（noui 未暴露窗口句柄，但 SDL 全局可取）----
+; 各平台统一走 SDL_SetWindowIcon：Windows 任务栏 / macOS Dock / Linux 窗口管理器都认。
+; 图标 BMP 在编译期嵌入二进制（单文件分发，不依赖外部资源文件）；运行时写到
+; 临时目录再交给 SDL_LoadBMP，用完删除。指针在 Nolang 侧用 *byte 承载，符号名
+; 大小写保留以匹配 SDL 的 C ABI。
+; 注意：不要用 SDL_GetBasePath 返回 str —— 该 FFI 返回值在本程序会触发运行时断言，
+; 且单文件方案也不需要它。
+#{c}
+SDL-GetKeyboardFocus = () (win *byte)
+
+#{c}
+SDL-LoadBMP = (path str) (surf *byte)
+
+#{c}
+SDL-SetWindowIcon = (win *byte, surf *byte) (ok bool)
+
+#{c}
+SDL-DestroySurface = (surf *byte)
+
+; 编译期嵌入的图标字节（路径相对 workspace 根）。
+#{embed='nocalc/assets/icon/icon.bmp'}
+icon-bytes []byte
+
+; ---- 按钮键码 ----
+K-0 = 100
+K-1 = 101
+K-2 = 102
+K-3 = 103
+K-4 = 104
+K-5 = 105
+K-6 = 106
+K-7 = 107
+K-8 = 108
+K-9 = 109
+K-DOT = 110
+K-ADD = 111
+K-SUB = 112
+K-MUL = 113
+K-DIV = 114
+K-EQ = 115
+K-ALL = 116
+K-BACK = 117
+K-NEG = 118
+K-COPY = 119
+K-COPYEXPR = 120
+K-CE = 121
+
+; ---- 配色（0xRRGGBBAA）----
+COL-BG = 0x14161cff
+COL-PANEL = 0x1d2130ff
+COL-DIGIT = 0x2b3142ff
+COL-OP = 0x39496bff
+COL-EQ = 0x3f7fd6ff
+COL-WARN = 0x8a3b46ff
+COL-COPY = 0x2f6b4aff
+COL-TEXT = 0xe8edf5ff
+
+; ---- 窗口与尺寸（单位 1/100 px）----
+WIN-W = 406
+WIN-H = 480
+
+; 40600 - 2 * ROOT-PAD(1200) = 38200，窗口宽度也跟着内容区收窄。
+CONTENT-W = 38200
+
+; 4 * BTN-W + 3 * ROW-GAP = 38200，正好等于 root 内容区宽度。
+; 行用 L-AC 居中；不能靠 set-pad 做水平留白：pad 四边都生效，会把按钮下推并压到下一行。
+; 展示区同宽同边界，右端复制图标也一起内缩。
+ROW-W = 38200
+BTN-W = 8800
+BTN-H = 6000
+ROW-GAP = 1000
+ROOT-PAD = 1200
+ROOT-GAP = 600
+
+; ---- 展示区（算式行 / 结果行）----
+; 两行结构完全一样：文本吃剩余宽度并右对齐 + 右端固定宽复制钮，
+; 所以「文本右边界 = 行右 - 内边距 - 复制钮宽 - 间距」对两行是同一个值。
+EXPR-H = 5600
+RES-H = 6400
+SHOW-PAD = 200
+SHOW-GAP = 800
+COPY-W = 6400
+COPY-H = 3200
+
+; 文本区宽 = 38200 - 200*2 - 800 - 6400 = 30600（38 个字符）。
+; 这里必须写字面量：由常量做减法会被推成 option，污染后面的算术。
+SHOW-CHAR-W = 800
+TXT-W = 30600
+TXT-CHARS = 38
+
+DEBUG-LAYOUT = 0
+SELFTEST = 0
+
+; 窗口标题栏文案：标题 + 状态提示都放这里，body 里不再重复。
+; 有状态时形如「计算器 · 已复制算式」。
+TITLE-BASE = '计算器'
+
+; 纯函数：把输入框文本转成 f64，非法输入按 0 处理。
+num-of = (s str) (v f64) {
+    v = 0.0
+    x = s.to-f64()
+    v = x: {
+        ok -> it
+
+        -> 0.0
+    }
+}
+
+; 历史快照读取：切片下标是 option，统一给安全默认值。
+hist-f64-at = (v []f64, i i64) (out f64) {
+    x = v[i]
+    out = x: {
+        ok -> it
+
+        -> 0.0
+    }
+}
+
+hist-str-at = (v []str, i i64) (out str) {
+    x = v[i]
+    out = x: {
+        ok -> it
+
+        -> ''
+    }
+}
+
+hist-i64-at = (v []i64, i i64) (out i64) {
+    x = v[i]
+    out = x: {
+        ok -> it
+
+        -> 0
+    }
+}
+
+; 展示行可视窗口：文本超过 38 字时按 off 取一段，off 夹紧到 [0, len-38]。
+; 短文本原样返回，仍由 label 的右对齐保持上下右边界一致。
+view-of = (text str, off i64) (view str, maxoff i64, shown-off i64) {
+    n = text.len()
+    maxoff = n - TXT-CHARS
+    (maxoff < 0) -> {
+        maxoff = 0
+    }
+    shown-off = off
+    (shown-off < 0) -> {
+        shown-off = 0
+    }
+    (shown-off > maxoff) -> {
+        shown-off = maxoff
+    }
+    end = shown-off + TXT-CHARS
+    (end > n) -> {
+        end = n
+    }
+    (maxoff == 0) -> {
+        view = text
+    }
+    (maxoff != 0) -> {
+        view = text.slice(shown-off, end)
+    }
+}
+
+; 纯函数：把状态提示拼到标题上（状态为空时只留标题）。
+title-of = (st str) (t str) {
+    t = TITLE-BASE
+    (st != '') -> {
+        b = TITLE-BASE
+        t = format('{b} · {st}')
+    }
+}
+
+; 纯函数：创建一行横向容器（先不挂父节点）。
+; noui 的 CHILD-IDX 是全局扁平数组：同一父的直接子必须连续，
+; 因此先建齐所有行并挂到 root，再逐行挂按钮。
+new-row = () (row i64) {
+    r = styled.new-styled()
+    r.set-lay(core.L-H | core.L-AC)
+    r.set-gap(ROW-GAP)
+    r.set-pad(1)
+    r.set-sw(ROW-W)
+    r.set-sh(BTN-H)
+    row = r.h
+}
+
+; 纯函数：创建一个按钮并返回句柄。
+mk-btn = (text str, key i64, color i64) (h i64) {
+    b = button.new-button(text)
+    b.set-key(key)
+    b.set-color(color)
+    b.set-sw(BTN-W)
+    b.set-sh(BTN-H)
+    h = b.h
+}
+
+; 纯函数：创建一行展示区（横向容器，先不挂父节点）。
+; bg 就是行底色：算式行用窗口底色（等于看不见），结果行用面板色当字段底。
+new-show-row = (bg i64, ht i64) (row i64) {
+    r = styled.new-styled()
+    r.set-lay(core.L-H | core.L-AC)
+    r.set-pad(SHOW-PAD)
+    r.set-gap(SHOW-GAP)
+    r.set-color(bg)
+    r.set-sw(ROW-W)
+    r.set-sh(ht)
+    row = r.h
+}
+
+; 纯函数：展示行里的文本 —— 吃掉主轴剩余宽度并右对齐。
+; sh 给成行的内容高，文本才会在行内垂直居中。
+mk-show-text = (text str, color i64, ht i64) (out label) {
+    out = label.new-label(text)
+    out.set-color(color)
+    out.set-lay(core.L-H | core.L-GROW)
+    out.set-align(3)
+    out.set-sh(ht)
+}
+
+; 纯函数：展示行右端的复制图标。用 icon 组件（C-ICON 只画字、不画底），
+; 底色透明；▣ 在字体回退链里有字形，语义是「叠放的两张纸」。
+mk-copy-icon = (key i64) (h i64) {
+    i = icon.new-icon('▣')
+    i.set-key(key)
+    i.set-color(COL-COPY)
+    i.set-sw(COPY-W)
+    i.set-sh(COPY-H)
+    i.set-lay(core.L-AC)
+    i.set-align(2)
+    h = i.h
+}
+
+; ============================================================================
+; 初始化
+; ============================================================================
+app.APP-WIN-W = WIN-W
+app.APP-WIN-H = WIN-H
+app.APP-WIN-WF = WIN-W * 100
+app.APP-WIN-HF = WIN-H * 100
+
+ok = app.app-init(TITLE-BASE)
+(ok == 0) -> {
+    root = app.app-root()
+    app.app-set-bg(COL-BG)
+    core.no-set-pad(root, ROOT-PAD)
+    core.no-set-gap(root, ROOT-GAP)
+
+    ; ---- 窗口图标：首帧主循环里设置（此时 SDL 窗口焦点已建立）----
+    ; 图标字节在编译期嵌入（#{embed}），单文件分发；不能在 app-init 后立刻设置：
+    ; 那时窗口还没 map，SDL_GetKeyboardFocus 取不到有效窗口，会导致运行时 brk。
+    icon-pending = 1
+    icon-retry = 0
+    icon-ok = 0
+
+    ; ---- 标题栏：标题与状态提示都只在这里显示，body 不重复 ----
+    we = window-ext.new-window-ext()
+    core.we-set-title(we.h, TITLE-BASE)
+
+    ; window-ext 默认带 WE-F-RES，app-frame 会把它推给真窗口；关掉缩放
+    core.we-set-resizable(we.h, 0)
+
+    ; ---- 展示区：算式行 / 结果行 + 5 行按钮 ----
+    ; noui 的 CHILD-IDX 是全局扁平数组：同一父的直接子必须连续挂载。
+    ; 所以先把 7 个行壳按顺序挂到 root，再逐行填子节点。
+    expr-row = new-show-row(COL-BG, EXPR-H)
+    res-row = new-show-row(COL-PANEL, RES-H)
+    r1 = new-row()
+    r2 = new-row()
+    r3 = new-row()
+    r4 = new-row()
+    r5 = new-row()
+
+    core.no-add-child(root, expr-row)
+    core.no-add-child(root, res-row)
+    core.no-add-child(root, r1)
+    core.no-add-child(root, r2)
+    core.no-add-child(root, r3)
+    core.no-add-child(root, r4)
+    core.no-add-child(root, r5)
+
+    ; ---- 算式行：右对齐算式 + 复制算式钮 ----
+    disp = mk-show-text('0', COL-TEXT, EXPR-H - SHOW-PAD * 2)
+    core.no-add-child(expr-row, disp.h)
+    core.no-add-child(expr-row, mk-copy-icon(K-COPYEXPR))
+
+    ; ---- 结果行：右对齐结果 + 复制结果钮（右边界与算式行对齐）----
+    res-lbl = mk-show-text('0', COL-TEXT, RES-H - SHOW-PAD * 2)
+    core.no-add-child(res-row, res-lbl.h)
+    core.no-add-child(res-row, mk-copy-icon(K-COPY))
+
+    core.no-add-child(r1, mk-btn('全清', K-ALL, COL-WARN))
+    core.no-add-child(r1, mk-btn('清除', K-CE, COL-DIGIT))
+    core.no-add-child(r1, mk-btn('清尾', K-BACK, COL-DIGIT))
+    core.no-add-child(r1, mk-btn('÷', K-DIV, COL-OP))
+
+    core.no-add-child(r2, mk-btn('7', K-7, COL-DIGIT))
+    core.no-add-child(r2, mk-btn('8', K-8, COL-DIGIT))
+    core.no-add-child(r2, mk-btn('9', K-9, COL-DIGIT))
+    core.no-add-child(r2, mk-btn('×', K-MUL, COL-OP))
+
+    core.no-add-child(r3, mk-btn('4', K-4, COL-DIGIT))
+    core.no-add-child(r3, mk-btn('5', K-5, COL-DIGIT))
+    core.no-add-child(r3, mk-btn('6', K-6, COL-DIGIT))
+    core.no-add-child(r3, mk-btn('-', K-SUB, COL-OP))
+
+    core.no-add-child(r4, mk-btn('1', K-1, COL-DIGIT))
+    core.no-add-child(r4, mk-btn('2', K-2, COL-DIGIT))
+    core.no-add-child(r4, mk-btn('3', K-3, COL-DIGIT))
+    core.no-add-child(r4, mk-btn('+', K-ADD, COL-OP))
+
+    core.no-add-child(r5, mk-btn('0', K-0, COL-DIGIT))
+    core.no-add-child(r5, mk-btn('.', K-DOT, COL-DIGIT))
+    core.no-add-child(r5, mk-btn('±', K-NEG, COL-DIGIT))
+    core.no-add-child(r5, mk-btn('=', K-EQ, COL-EQ))
+
+    ; ---- 计算器状态 ----
+    cur = '0'
+    acc = 0.0
+    expr = ''
+    expr-op = 0
+    pending = 0
+    fresh = 0
+    done = 0
+    err = 0
+
+    ; 每一步「左值 op 右值」结算前的快照，供完成态逐 token 回退。
+    ; 五条数组同进同出；pop 是陈述位（不回传元素），所以先按下标读再 pop。
+    H-ACC []f64 = with-cap(64)
+    H-EXPR []str = with-cap(64)
+    H-EXPR-OP []i64 = with-cap(64)
+    H-OP []i64 = with-cap(64)
+    H-NUM []str = with-cap(64)
+
+    ; 1 表示栈顶那条历史描述的是「正在编辑的右操作数」，编辑时要同步它的 num。
+    H-LIVE = 0
+
+    ; 展示区横向滚动偏移（字符数），分别对应算式行和结果行。
+    expr-scroll = 0
+    res-scroll = 0
+
+    ; 鼠标拖拽：drag-kind 1=算式行 2=结果行。
+    drag-on = 0
+    drag-x = 0
+    drag-kind = 0
+    drag-start = 0
+    status-text = ''
+    st-frames = 0
+    st-step = 0
+
+    ; 首帧先布局，保证第一次点击能命中
+    no-scene.cs-layout(root, 0, 0, app.app-win-wf(), app.app-win-hf())
+
+    ; 布局自检（no build -ld-DEBUG-LAYOUT=1 时输出，正常构建为 0）
+    (DEBUG-LAYOUT == 1) -> {
+        rx, ry, rw, rh = no-scene.cs-rect(root)
+        print('root: {rx},{ry} {rw}x{rh}')
+        r1x, r1y, r1w, r1h = no-scene.cs-rect(r1)
+        r2x, r2y, r2w, r2h = no-scene.cs-rect(r2)
+        r3x, r3y, r3w, r3h = no-scene.cs-rect(r3)
+        r4x, r4y, r4w, r4h = no-scene.cs-rect(r4)
+        r5x, r5y, r5w, r5h = no-scene.cs-rect(r5)
+        print('row1 {r1x},{r1y} {r1w}x{r1h}')
+        lay1 = core.no-lay(r1)
+        kind1 = core.no-kind(r1)
+        n1 = no-scene.cs-child-count(r1)
+        print('row1 lay={lay1} kind={kind1} children={n1}')
+        print('row2 y={r2y} h={r2h}')
+        print('row3 y={r3y} h={r3h}')
+        print('row4 y={r4y} h={r4h}')
+        print('row5 y={r5y} h={r5h}')
+        b1 = core.no-child(r1, 0)
+        b2 = core.no-child(r1, 3)
+        b1x, b1y, b1w, b1h = no-scene.cs-rect(b1)
+        b2x, b2y, b2w, b2h = no-scene.cs-rect(b2)
+        print('btn1 {b1x},{b1y} {b1w}x{b1h}')
+        print('btn4 {b2x},{b2y} {b2w}x{b2h}')
+
+        ; 展示区：两行的文本右边界必须落在同一 x 上
+        ex, ey, ew, eh = no-scene.cs-rect(expr-row)
+        sx, sy, sw2, sh2 = no-scene.cs-rect(res-row)
+        dx, dy, dw, dh = no-scene.cs-rect(disp.h)
+        lx, ly, lw, lh = no-scene.cs-rect(res-lbl.h)
+        print('expr-row {ex},{ey} {ew}x{eh}')
+        print('res-row {sx},{sy} {sw2}x{sh2}')
+        print('expr-text {dx},{dy} {dw}x{dh}')
+        print('res-text {lx},{ly} {lw}x{lh}')
+        ec = core.no-child(expr-row, 1)
+        rc = core.no-child(res-row, 1)
+        ecx, ecy, ecw, ech = no-scene.cs-rect(ec)
+        rcx, rcy, rcw, rch = no-scene.cs-rect(rc)
+        print('expr-copy {ecx},{ecy} {ecw}x{ech}')
+        print('res-copy {rcx},{rcy} {rcw}x{rch}')
+    }
+
+    ; 端到端自检（no build -ld-SELFTEST=1 时注入按键，验证顺序求值 + 复制）
+    (SELFTEST == 1) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((42 << 8) | 4)
+        app.app-event-push((52 << 8) | 4)
+        app.app-event-push((61 << 8) | 4)
+        app.app-event-push((2 << 56) | (99 << 8) | 4)
+    }
+    (SELFTEST == 2) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((115 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((61 << 8) | 4)
+    }
+    (SELFTEST == 3) -> {
+        app.app-event-push((49 << 8) | 4)
+        app.app-event-push((47 << 8) | 4)
+        app.app-event-push((48 << 8) | 4)
+        app.app-event-push((61 << 8) | 4)
+    }
+    (SELFTEST == 4) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((2 << 56) | (99 << 8) | 4)
+    }
+
+    ; 5 / 6：鼠标点展示区右端的复制钮（验证新按钮的命中 + 复制链路）。
+    ; 事件里 x / y 是像素，坐标由布局常量推出来：复制钮中心 = 行内容右边界 - 钮宽/2。
+    (SELFTEST == 5) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        cp-x = (ROOT-PAD + CONTENT-W - SHOW-PAD - COPY-W / 2) / 100
+        cp-y = (ROOT-PAD + EXPR-H + ROOT-GAP + RES-H / 2) / 100
+        app.app-event-push(2 | (cp-x << 8) | (cp-y << 32))
+    }
+    (SELFTEST == 6) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        cp-x = (ROOT-PAD + CONTENT-W - SHOW-PAD - COPY-W / 2) / 100
+        cp-y = (ROOT-PAD + EXPR-H / 2) / 100
+        app.app-event-push(2 | (cp-x << 8) | (cp-y << 32))
+    }
+
+    (SELFTEST == 7) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((42 << 8) | 4)
+        app.app-event-push((52 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((53 << 8) | 4)
+        app.app-event-push((42 << 8) | 4)
+        app.app-event-push((54 << 8) | 4)
+        app.app-event-push((61 << 8) | 4)
+    }
+
+    ; 8：12+23+34 → 清尾 → 12+23+3 → 清尾 → 12+23+
+    ;               →(补 34) 清除 → 12+23+ → 清除 → 12+23
+    ;               → 清除 → 12+23+ → 清除 → 12+23 → 清尾 → 12+2 → 12+ → 12
+    ;               → 单独数字再清尾：1 → 0，最后 5 = 验证仍能输入
+    ; 每帧只消费一个事件，按帧号打印中间态。注入环形队列留一槽判满，实际只能装 15 个，
+    ; 所以第 15 帧后再补推剩下 5 个。
+    ; 「清除」中心像素 (166,174)，「清尾」中心 (272,174)（缩窄后仍落在各自键内）。
+    (SELFTEST == 8) -> {
+        app.app-event-push((49 << 8) | 4)
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((52 << 8) | 4)
+        app.app-event-push(2 | (272 << 8) | (174 << 32))
+        app.app-event-push(2 | (272 << 8) | (174 << 32))
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((52 << 8) | 4)
+        app.app-event-push(2 | (166 << 8) | (174 << 32))
+        app.app-event-push(2 | (166 << 8) | (174 << 32))
+        app.app-event-push(2 | (166 << 8) | (174 << 32))
+        ; 余下 清除/清尾/清尾/5/= 在第 15 帧后再补推。
+    }
+
+    ; 9：鼠标移动事件验证光标 —— 按钮上 pointer=1，空白处 pointer=0
+    (SELFTEST == 9) -> {
+        app.app-event-push(3 | (60 << 8) | (174 << 32))
+        app.app-event-push(3 | (60 << 8) | (120 << 32))
+    }
+
+    ; 10：完成态继续清尾逐格回退 12+23 → 12+2 → 12+ → 12
+    (SELFTEST == 10) -> {
+        app.app-event-push((49 << 8) | 4)
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push(2 | (272 << 8) | (174 << 32))
+        app.app-event-push(2 | (272 << 8) | (174 << 32))
+        app.app-event-push(2 | (272 << 8) | (174 << 32))
+        app.app-event-push(2 | (272 << 8) | (174 << 32))
+    }
+
+    ; 11：超长算式裁剪 + 鼠标拖拽横向滚动（直接置长文本，避免塞爆事件队列）
+    (SELFTEST == 11) -> {
+        cur = 'D123456789012345'
+        expr = 'A123456789012345 + B123456789012345 + C123456789012345'
+        expr-op = calc.OP-ADD
+        pending = calc.OP-ADD
+        fresh = 0
+        done = 0
+        err = 0
+        acc = 0.0
+        app.app-event-push(2 | (200 << 8) | (40 << 32))
+        app.app-event-push(3 | (50 << 8) | (40 << 32))
+        app.app-event-push(6 | (50 << 8) | (40 << 32))
+    }
+
+    ; 12：0.1 + 0.2 端到端，结果行/剪贴板都应是 0.3
+    (SELFTEST == 12) -> {
+        app.app-event-push((48 << 8) | 4)
+        app.app-event-push((110 << 8) | 4)
+        app.app-event-push((49 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((48 << 8) | 4)
+        app.app-event-push((110 << 8) | 4)
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((61 << 8) | 4)
+    }
+
+    ; ========================================================================
+    ; 主循环
+    ; ========================================================================
+    !! {
+
+        ; ---- 窗口图标：焦点窗口就绪后设置一次（最多等 60 帧）----
+        ; SDL_GetKeyboardFocus 在窗口刚创建时可能为空，需等窗口真正获得焦点；
+        ; dummy 驱动下焦点窗口虽在但 SetWindowIcon 会失败，静默降级即可。
+        (icon-pending == 1) -> {
+            icon-retry-next = icon-retry + 1 #{overflow=wrap}
+            icon-retry-next: {
+                ok -> {
+                    icon-retry = it
+                }
+
+                -> {
+                    icon-retry = 60
+                }
+            }
+            icon-win = SDL-GetKeyboardFocus()
+            icon-win-ok = icon-win != nil
+            (icon-win-ok) -> {
+                icon-pending = 0
+                icon-tmpdir = '.'
+                tmp-env = os.get-env('TMPDIR')
+                tmp-env: {
+                    ok -> {
+                        icon-tmpdir = it
+                    }
+
+                    -> {
+                        icon-tmpdir = '.'
+                    }
+                }
+                icon-tmppath = ''
+                icon-tmppath.push-str(icon-tmpdir)
+                icon-tmppath.push-str('/nocalc-icon.bmp')
+                icon-wrote = fs.write-bytes(icon-tmppath, icon-bytes)
+                icon-wrote-ok = icon-wrote != nil
+                (icon-wrote-ok) -> {
+                    icon-surf = SDL-LoadBMP(icon-tmppath)
+                    icon-surf-ok = icon-surf != nil
+                    icon-set = icon-surf-ok ? SDL-SetWindowIcon(icon-win, icon-surf) : false
+                    icon-ok = icon-set ? 1 : 0
+                    SDL-DestroySurface(icon-surf)
+                    fs.remove(icon-tmppath)
+                }
+                (DEBUG-LAYOUT == 1) -> {
+                    print('ICON ok={icon-ok} retry={icon-retry}')
+                }
+            }
+            (icon-retry >= 60) -> {
+                icon-pending = 0
+            }
+        }
+
+        t, mx, my = app.app-poll()
+        act = 0
+        copy-req = 0
+
+        ; ---- 鼠标移动：hover + 光标（按钮 / 复制图标带 key，显示小手）----
+        (t == 3) -> {
+            px = app.fx(mx)
+            py = app.fx(my)
+            hov = app.app-hover(root, px, py)
+            pointer = 0
+            (hov >= 0) -> {
+                hk = core.no-key(hov)
+                (hk > 0) -> {
+                    pointer = 1
+                }
+            }
+            _noui-set-cursor(pointer)
+            (drag-on != 0) -> {
+                dx = (app.fx(mx) - drag-x) / SHOW-CHAR-W
+                (drag-kind == 1) -> {
+                    expr-scroll = drag-start - dx
+                }
+                (drag-kind == 2) -> {
+                    res-scroll = drag-start - dx
+                }
+            }
+            (SELFTEST == 9) -> {
+                print('CURSOR hov={hov} pointer={pointer}')
+            }
+        }
+
+        ; ---- 左键：按钮 / 复制钮走 key；按在展示区则开始横向拖拽 ----
+        (t == 2) -> {
+            px = app.fx(mx)
+            py = app.fx(my)
+            hit = no-scene.cs-hit(root, px, py)
+            (hit >= 0) -> {
+                k = core.no-key(hit)
+                (k > 0) -> {
+                    act = k
+                }
+                show-hit = hit == expr-row || hit == res-row || hit == disp.h || hit == res-lbl.h
+                (show-hit) -> {
+                    drag-on = 1
+                    drag-x = px
+                    (hit == expr-row || hit == disp.h) -> {
+                        drag-kind = 1
+                        drag-start = expr-scroll
+                    }
+                    (hit == res-row || hit == res-lbl.h) -> {
+                        drag-kind = 2
+                        drag-start = res-scroll
+                    }
+                }
+            }
+        }
+
+        ; ---- 鼠标抬起：结束展示区拖拽 ----
+        (t == 6) -> {
+            drag-on = 0
+        }
+
+        ; ---- 滚轮：悬停在展示区时横向滚动 ----
+        (t == 5) -> {
+            px = app.fx(mx)
+            py = app.fx(my)
+            hit = no-scene.cs-hit(root, px, py)
+            (hit >= 0) -> {
+                wheel-d = app.app-wheel()
+                (hit == expr-row || hit == disp.h) -> {
+                    expr-scroll = expr-scroll + wheel-d * 3
+                }
+                (hit == res-row || hit == res-lbl.h) -> {
+                    res-scroll = res-scroll + wheel-d * 3
+                }
+            }
+        }
+
+        ; ---- 键盘 ----
+        (t == 4) -> {
+            kc = mx.to-i64()
+            mods = app.app-mods()
+            cmd = (mods & 2) != 0 || (mods & 8) != 0
+
+            (kc == 27) -> {
+                act = -1
+            }
+            (kc >= 48 && kc <= 57) -> {
+                act = K-0 + (kc - 48)
+            }
+            (kc >= 96 && kc <= 105) -> {
+                act = K-0 + (kc - 96)
+            }
+            (kc == 46 || kc == 110) -> {
+                act = K-DOT
+            }
+            (kc == 43 || kc == 107) -> {
+                act = K-ADD
+            }
+            (kc == 45 || kc == 109) -> {
+                act = K-SUB
+            }
+            (kc == 42 || kc == 106) -> {
+                act = K-MUL
+            }
+            (kc == 47 || kc == 111) -> {
+                act = K-DIV
+            }
+            (kc == 13) -> {
+                act = K-EQ
+            }
+            (kc == 61) -> {
+                (app.app-shift()) -> {
+                    act = K-ADD
+                }
+                (! app.app-shift()) -> {
+                    act = K-EQ
+                }
+            }
+            (kc == 8 || kc == 127) -> {
+                act = K-BACK
+            }
+            (kc == 99) -> {
+                (cmd) -> {
+                    act = K-COPY
+                }
+                (! cmd) -> {
+                    act = K-ALL
+                }
+            }
+            (kc == 115) -> {
+                act = K-NEG
+            }
+        }
+
+        ; ---- 退出 ----
+        (act == -1) -> {
+            break
+        }
+
+        ; ---- 数字 ----
+        (act >= K-0 && act <= K-9) -> {
+            (done != 0 || err != 0) -> {
+                cur = '0'
+                acc = 0.0
+                expr = ''
+                expr-op = 0
+                pending = 0
+                fresh = 0
+                done = 0
+                err = 0
+                H-ACC.clear()
+                H-EXPR.clear()
+                H-EXPR-OP.clear()
+                H-OP.clear()
+                H-NUM.clear()
+                H-LIVE = 0
+            }
+            (fresh != 0) -> {
+                cur = '0'
+                fresh = 0
+            }
+            d = (act - K-0).to-str()
+            cur = calc.calc-append-digit(cur, d)
+            (H-LIVE != 0) -> {
+                n = H-ACC.len()
+                base = hist-f64-at(H-ACC, n - 1)
+                base-expr = hist-str-at(H-EXPR, n - 1)
+                base-op = hist-i64-at(H-EXPR-OP, n - 1)
+                step-op = hist-i64-at(H-OP, n - 1)
+                H-ACC.pop()
+                H-EXPR.pop()
+                H-EXPR-OP.pop()
+                H-OP.pop()
+                H-NUM.pop()
+                H-ACC.push(base)
+                H-EXPR.push(base-expr)
+                H-EXPR-OP.push(base-op)
+                H-OP.push(step-op)
+                H-NUM.push(cur)
+            }
+            (pending == 0) -> {
+                expr = cur
+                expr-op = 0
+                acc = num-of(cur)
+            }
+            status-text = '输入中'
+        }
+
+        ; ---- 小数点 ----
+        (act == K-DOT) -> {
+            (done != 0 || err != 0) -> {
+                cur = '0'
+                acc = 0.0
+                expr = ''
+                expr-op = 0
+                pending = 0
+                fresh = 0
+                done = 0
+                err = 0
+                H-ACC.clear()
+                H-EXPR.clear()
+                H-EXPR-OP.clear()
+                H-OP.clear()
+                H-NUM.clear()
+                H-LIVE = 0
+            }
+            (fresh != 0) -> {
+                cur = '0'
+                fresh = 0
+            }
+            cur = calc.calc-append-dot(cur)
+            (H-LIVE != 0) -> {
+                n = H-ACC.len()
+                base = hist-f64-at(H-ACC, n - 1)
+                base-expr = hist-str-at(H-EXPR, n - 1)
+                base-op = hist-i64-at(H-EXPR-OP, n - 1)
+                step-op = hist-i64-at(H-OP, n - 1)
+                H-ACC.pop()
+                H-EXPR.pop()
+                H-EXPR-OP.pop()
+                H-OP.pop()
+                H-NUM.pop()
+                H-ACC.push(base)
+                H-EXPR.push(base-expr)
+                H-EXPR-OP.push(base-op)
+                H-OP.push(step-op)
+                H-NUM.push(cur)
+            }
+            (pending == 0) -> {
+                expr = cur
+                expr-op = 0
+                acc = num-of(cur)
+            }
+            status-text = '输入中'
+        }
+
+        ; ---- 正负号 ----
+        (act == K-NEG) -> {
+            (done != 0 || err != 0) -> {
+                acc = num-of(cur)
+                expr = cur
+                expr-op = 0
+                done = 0
+                err = 0
+                pending = 0
+                H-ACC.clear()
+                H-EXPR.clear()
+                H-EXPR-OP.clear()
+                H-OP.clear()
+                H-NUM.clear()
+                H-LIVE = 0
+            }
+            was-fresh = fresh
+            (fresh != 0) -> {
+                cur = '-0'
+                fresh = 0
+            }
+            (was-fresh == 0) -> {
+                cur = calc.calc-negate(cur)
+            }
+            (H-LIVE != 0) -> {
+                n = H-ACC.len()
+                base = hist-f64-at(H-ACC, n - 1)
+                base-expr = hist-str-at(H-EXPR, n - 1)
+                base-op = hist-i64-at(H-EXPR-OP, n - 1)
+                step-op = hist-i64-at(H-OP, n - 1)
+                H-ACC.pop()
+                H-EXPR.pop()
+                H-EXPR-OP.pop()
+                H-OP.pop()
+                H-NUM.pop()
+                H-ACC.push(base)
+                H-EXPR.push(base-expr)
+                H-EXPR-OP.push(base-op)
+                H-OP.push(step-op)
+                H-NUM.push(cur)
+            }
+            (pending == 0) -> {
+                expr = cur
+                expr-op = 0
+                acc = num-of(cur)
+            }
+            status-text = '已切换正负号'
+        }
+
+        ; ---- 清尾：每次只退一格，不一次删到头 ----
+        ; 12+23+34 → 12+23+3 → 12+23+ → 12+23（完成态）
+        ; 完成后继续按：12+2 → 12+ → 12 → 1 → 0。
+        (act == K-BACK) -> {
+            err-state = err != 0
+            done-state = done != 0 && err == 0
+            has-op = pending != 0
+
+            ; 四个分支用同一批快照变量配对，互不重叠（guard 不是 else）。
+            editing-right = (! err-state) && (! done-state) && has-op && fresh == 0
+            op-waiting = (! err-state) && (! done-state) && has-op && fresh != 0
+            editing-left = (! err-state) && (! done-state) && (! has-op)
+            live = H-LIVE
+            lv-base = 0.0
+            lv-expr = ''
+            lv-expr-op = 0
+            lv-op = 0
+            (editing-right) -> {
+                (live != 0) -> {
+                    n = H-ACC.len()
+                    lv-base = hist-f64-at(H-ACC, n - 1)
+                    lv-expr = hist-str-at(H-EXPR, n - 1)
+                    lv-expr-op = hist-i64-at(H-EXPR-OP, n - 1)
+                    lv-op = hist-i64-at(H-OP, n - 1)
+                    H-ACC.pop()
+                    H-EXPR.pop()
+                    H-EXPR-OP.pop()
+                    H-OP.pop()
+                    H-NUM.pop()
+                }
+                cur = calc.calc-backspace(cur)
+                (cur == '0') -> {
+                    fresh = 1
+                    (live != 0) -> {
+                        acc = lv-base
+                        expr = lv-expr
+                        expr-op = lv-expr-op
+                        pending = lv-op
+                        H-LIVE = 0
+                    }
+                }
+                (cur != '0') -> {
+                    (live != 0) -> {
+                        H-ACC.push(lv-base)
+                        H-EXPR.push(lv-expr)
+                        H-EXPR-OP.push(lv-expr-op)
+                        H-OP.push(lv-op)
+                        H-NUM.push(cur)
+                    }
+                }
+
+                ; expr 仍是左侧算式，显示层会重新拼上 pending + cur
+                done = 0
+                err = 0
+                status-text = '已清尾'
+            }
+            (op-waiting) -> {
+                pending = 0
+                fresh = 0
+                cur = calc.calc-num(acc)
+                done = 1
+                err = 0
+                status-text = '已清除运算符'
+            }
+            (editing-left) -> {
+                cur = calc.calc-backspace(cur)
+                expr = cur
+                expr-op = 0
+                acc = num-of(cur)
+                fresh = 0
+                done = 0
+                err = 0
+                status-text = '已清尾'
+            }
+            (done-state) -> {
+                n = H-ACC.len()
+                (n > 0) -> {
+                    base = hist-f64-at(H-ACC, n - 1)
+                    base-expr = hist-str-at(H-EXPR, n - 1)
+                    base-op = hist-i64-at(H-EXPR-OP, n - 1)
+                    step-op = hist-i64-at(H-OP, n - 1)
+                    last = hist-str-at(H-NUM, n - 1)
+                    now = calc.calc-backspace(last)
+                    H-ACC.pop()
+                    H-EXPR.pop()
+                    H-EXPR-OP.pop()
+                    H-OP.pop()
+                    H-NUM.pop()
+                    (now == '0') -> {
+                        acc = base
+                        expr = base-expr
+                        expr-op = base-op
+                        pending = step-op
+                        fresh = 1
+                        cur = '0'
+                        H-LIVE = 0
+                        status-text = '已清尾'
+                    }
+                    (now != '0') -> {
+                        H-ACC.push(base)
+                        H-EXPR.push(base-expr)
+                        H-EXPR-OP.push(base-op)
+                        H-OP.push(step-op)
+                        H-NUM.push(now)
+                        acc = base
+
+                        ; expr 只放左侧算式，显示层会用 pending + cur 再拼一次
+                        expr = base-expr
+                        expr-op = base-op
+                        pending = step-op
+                        fresh = 0
+                        cur = now
+                        H-LIVE = 1
+                        status-text = '已清尾'
+                    }
+                    done = 0
+                    err = 0
+                }
+                (n == 0) -> {
+                    cur = calc.calc-backspace(cur)
+                    expr = cur
+                    expr-op = 0
+                    acc = num-of(cur)
+                    pending = 0
+                    fresh = 0
+                    done = 0
+                    err = 0
+                    H-LIVE = 0
+                    status-text = '已清尾'
+                }
+            }
+        }
+
+        ; ---- 清除：每次清掉一个 token，不一次清到头 ----
+        ; 12+23+34 → 12+23+ → 12+23 → 12+ → 12 → 0。
+        (act == K-CE) -> {
+            err-state = err != 0
+            done-state = done != 0 && err == 0
+            has-op = pending != 0
+            editing-right = (! err-state) && (! done-state) && has-op && fresh == 0
+            op-waiting = (! err-state) && (! done-state) && has-op && fresh != 0
+            editing-left = (! err-state) && (! done-state) && (! has-op)
+            live = H-LIVE
+            lv-base = 0.0
+            lv-expr = ''
+            lv-expr-op = 0
+            lv-op = 0
+            (editing-right) -> {
+                (live != 0) -> {
+                    n = H-ACC.len()
+                    lv-base = hist-f64-at(H-ACC, n - 1)
+                    lv-expr = hist-str-at(H-EXPR, n - 1)
+                    lv-expr-op = hist-i64-at(H-EXPR-OP, n - 1)
+                    lv-op = hist-i64-at(H-OP, n - 1)
+                    H-ACC.pop()
+                    H-EXPR.pop()
+                    H-EXPR-OP.pop()
+                    H-OP.pop()
+                    H-NUM.pop()
+                    acc = lv-base
+                    expr = lv-expr
+                    expr-op = lv-expr-op
+                    pending = lv-op
+                    H-LIVE = 0
+                }
+                cur = '0'
+                fresh = 1
+                done = 0
+                err = 0
+                status-text = '已清除当前数'
+            }
+            (op-waiting) -> {
+                pending = 0
+                fresh = 0
+                cur = calc.calc-num(acc)
+                done = 1
+                err = 0
+                status-text = '已清除运算符'
+            }
+            (editing-left) -> {
+                cur = '0'
+                acc = 0.0
+                expr = '0'
+                expr-op = 0
+                pending = 0
+                fresh = 0
+                done = 0
+                err = 0
+                H-LIVE = 0
+                status-text = '已清除'
+            }
+            (done-state) -> {
+                n = H-ACC.len()
+                (n > 0) -> {
+                    base = hist-f64-at(H-ACC, n - 1)
+                    base-expr = hist-str-at(H-EXPR, n - 1)
+                    base-op = hist-i64-at(H-EXPR-OP, n - 1)
+                    step-op = hist-i64-at(H-OP, n - 1)
+                    H-ACC.pop()
+                    H-EXPR.pop()
+                    H-EXPR-OP.pop()
+                    H-OP.pop()
+                    H-NUM.pop()
+                    acc = base
+                    expr = base-expr
+                    expr-op = base-op
+                    pending = step-op
+                    fresh = 1
+                    cur = '0'
+                    done = 0
+                    err = 0
+                    H-LIVE = 0
+                    status-text = '已清除当前数'
+                }
+                (n == 0) -> {
+                    cur = '0'
+                    acc = 0.0
+                    expr = '0'
+                    expr-op = 0
+                    pending = 0
+                    fresh = 0
+                    done = 0
+                    err = 0
+                    H-LIVE = 0
+                    status-text = '已清除'
+                }
+            }
+        }
+
+        ; ---- 全清：连累计值一起归零 ----
+        (act == K-ALL) -> {
+            cur = '0'
+            acc = 0.0
+            expr = ''
+            expr-op = 0
+            pending = 0
+            fresh = 0
+            done = 0
+            err = 0
+            H-ACC.clear()
+            H-EXPR.clear()
+            H-EXPR-OP.clear()
+            H-OP.clear()
+            H-NUM.clear()
+            H-LIVE = 0
+            status-text = '已全清'
+        }
+
+        ; ---- 四则运算：先结算左侧，再挂起新运算符 ----
+        (act >= K-ADD && act <= K-DIV) -> {
+            op = calc.OP-ADD
+            (act == K-SUB) -> {
+                op = calc.OP-SUB
+            }
+            (act == K-MUL) -> {
+                op = calc.OP-MUL
+            }
+            (act == K-DIV) -> {
+                op = calc.OP-DIV
+            }
+            (done != 0) -> {
+                expr = calc.calc-num(acc)
+                expr-op = 0
+                cur = expr
+                pending = 0
+                fresh = 0
+                done = 0
+                err = 0
+                H-ACC.clear()
+                H-EXPR.clear()
+                H-EXPR-OP.clear()
+                H-OP.clear()
+                H-NUM.clear()
+                H-LIVE = 0
+            }
+            (fresh != 0 && pending != 0) -> {
+                pending = op
+                status-text = '已切换运算符'
+            }
+            (fresh == 0 || pending == 0) -> {
+                cv = num-of(cur)
+                okall = 1
+
+                ; 回退编辑态的栈顶已经是这一步；正常输入才需要新压一条快照。
+                live = H-LIVE
+                H-LIVE = 0
+                need-hist = live == 0 && pending != 0
+                (need-hist) -> {
+                    H-ACC.push(acc)
+                    H-EXPR.push(expr)
+                    H-EXPR-OP.push(expr-op)
+                    H-OP.push(pending)
+                    H-NUM.push(cur)
+                }
+                (pending == 0) -> {
+                    acc = cv
+                    expr = cur
+                    expr-op = 0
+                }
+                (pending != 0) -> {
+                    r, vok = calc.calc-apply(acc, pending, cv)
+                    (vok) -> {
+                        expr = calc.calc-combine(expr, expr-op, pending, cur)
+                        expr-op = pending
+                        acc = r
+                        cur = calc.calc-num(r)
+                    }
+                    (! vok) -> {
+                        expr = calc.calc-combine(expr, expr-op, pending, cur)
+                        expr-op = pending
+                        err = 1
+                        done = 1
+                        pending = 0
+                        fresh = 0
+                        okall = 0
+                        status-text = '除数不能为 0'
+                    }
+                }
+                (okall != 0) -> {
+                    pending = op
+                    fresh = 1
+                    status-text = '等待下一个数'
+                }
+            }
+        }
+
+        ; ---- 等号：结算并进入完成态 ----
+        (act == K-EQ) -> {
+            (done == 0) -> {
+                cv = num-of(cur)
+                (pending == 0) -> {
+                    acc = cv
+                    expr = cur
+                    expr-op = 0
+                }
+                (pending != 0) -> {
+                    (fresh == 0) -> {
+                        live = H-LIVE
+                        H-LIVE = 0
+                        need-hist = live == 0
+                        (need-hist) -> {
+                            H-ACC.push(acc)
+                            H-EXPR.push(expr)
+                            H-EXPR-OP.push(expr-op)
+                            H-OP.push(pending)
+                            H-NUM.push(cur)
+                        }
+                        r, vok = calc.calc-apply(acc, pending, cv)
+                        (vok) -> {
+                            expr = calc.calc-combine(expr, expr-op, pending, cur)
+                            expr-op = pending
+                            acc = r
+                            cur = calc.calc-num(r)
+                        }
+                        (! vok) -> {
+                            expr = calc.calc-combine(expr, expr-op, pending, cur)
+                            expr-op = pending
+                            err = 1
+                            status-text = '除数不能为 0'
+                        }
+                    }
+                }
+                pending = 0
+                fresh = 0
+                done = 1
+                (status-text != '除数不能为 0') -> {
+                    status-text = '已计算 · 可复制结果'
+                }
+            }
+        }
+
+        ; ---- 复制请求先记下，等结果串算好再写剪贴板 ----
+        (act == K-COPY) -> {
+            copy-req = 1
+        }
+        (act == K-COPYEXPR) -> {
+            copy-req = 2
+        }
+
+        ; ---- 状态 -> 显示 ----
+        ; 算式行只放算式；结果行自己带「= 」前缀，不在算式行重复结果。
+        res = calc.calc-num(acc)
+        disp-text = cur
+        (done != 0) -> {
+            disp-text = expr
+        }
+        (done == 0 && pending != 0) -> {
+            (fresh != 0) -> {
+                disp-text = calc.calc-pending(expr, expr-op, pending)
+            }
+            (fresh == 0) -> {
+                disp-text = calc.calc-combine(expr, expr-op, pending, cur)
+            }
+        }
+        (err != 0) -> {
+            disp-text = expr
+        }
+
+        ; 结果串：完成态用 acc；正在输入第二个数时用实时结算值
+        clipv = res
+        (done == 0 && pending != 0 && fresh == 0) -> {
+            cv = num-of(cur)
+            lr, lok = calc.calc-apply(acc, pending, cv)
+            (lok) -> {
+                clipv = calc.calc-num(lr)
+            }
+            (! lok) -> {
+                clipv = '错误'
+            }
+        }
+        (err != 0) -> {
+            clipv = '错误'
+        }
+
+        ; 结果行的显示串带「= 」前缀，复制时仍然只复制纯结果 clipv
+        resline = format('= {clipv}')
+
+        ; 超长文本只显示可视窗口，避免越界；短文本仍右对齐保持上下边界一致。
+        expr-view, expr-max, expr-scroll = view-of(disp-text, expr-scroll)
+        res-view, res-max, res-scroll = view-of(resline, res-scroll)
+
+        (copy-req == 1) -> {
+            app.app-clipboard-copy(clipv)
+            status-text = '已复制结果'
+        }
+        (copy-req == 2) -> {
+            app.app-clipboard-copy(disp-text)
+            status-text = '已复制算式'
+        }
+
+        (SELFTEST > 0) -> {
+            st-step = no-scene.cs-inc(st-step)
+        }
+        (SELFTEST == 8) -> {
+            (st-step == 8) -> {
+                print('STEP typed display={disp-text} result={resline}')
+            }
+            (st-step == 9) -> {
+                print('STEP tail-1 display={disp-text} result={resline}')
+            }
+            (st-step == 10) -> {
+                print('STEP tail-2 display={disp-text} result={resline}')
+            }
+            (st-step == 13) -> {
+                print('STEP clear-1 display={disp-text} result={resline}')
+            }
+            (st-step == 14) -> {
+                print('STEP clear-2 display={disp-text} result={resline}')
+            }
+            (st-step == 15) -> {
+                print('STEP ce-unwind display={disp-text} result={resline}')
+                app.app-event-push(2 | (166 << 8) | (174 << 32))
+                app.app-event-push((8 << 8) | 4)
+                app.app-event-push((8 << 8) | 4)
+                app.app-event-push((53 << 8) | 4)
+                app.app-event-push((61 << 8) | 4)
+            }
+            (st-step == 16) -> {
+                print('STEP ce-cancel display={disp-text} result={resline}')
+            }
+            (st-step == 17) -> {
+                print('STEP tail-single-1 display={disp-text} result={resline}')
+            }
+            (st-step == 18) -> {
+                print('STEP tail-single-2 display={disp-text} result={resline}')
+            }
+            (st-step == 20) -> {
+                print('STEP resumed display={disp-text} result={resline}')
+            }
+        }
+
+        (SELFTEST == 10) -> {
+            (st-step == 7) -> {
+                print('STEP10 done display={disp-text} result={resline}')
+            }
+            (st-step == 8) -> {
+                print('STEP10 tail-num display={disp-text} result={resline}')
+            }
+            (st-step == 9) -> {
+                print('STEP10 tail-empty display={disp-text} result={resline}')
+            }
+            (st-step == 10) -> {
+                print('STEP10 tail-cancel display={disp-text} result={resline}')
+            }
+        }
+
+        (SELFTEST == 11) -> {
+            (st-step == 1) -> {
+                print('SCROLL init view={expr-view} off={expr-scroll}')
+            }
+            (st-step == 2) -> {
+                print('SCROLL drag view={expr-view} off={expr-scroll}')
+            }
+            (st-step == 3) -> {
+                print('SCROLL end view={expr-view} off={expr-scroll}')
+            }
+        }
+
+        (SELFTEST > 0) -> {
+            st-frames = no-scene.cs-inc(st-frames)
+            st-limit = 8
+            (SELFTEST == 7) -> {
+                st-limit = 12
+            }
+            (SELFTEST == 8) -> {
+                st-limit = 22
+            }
+            (SELFTEST == 10) -> {
+                st-limit = 12
+            }
+            (SELFTEST == 11) -> {
+                st-limit = 5
+            }
+            (st-frames >= st-limit) -> {
+                pasted = app.app-clipboard-paste()
+                ttl = app.app-window-title()
+                wres = core.we-resizable(we.h)
+                print('SELFTEST display={disp-text}')
+                print('SELFTEST result={clipv}')
+                print('SELFTEST result-line={resline}')
+                print('SELFTEST clipboard={pasted}')
+                print('SELFTEST title={ttl}')
+                print('SELFTEST resizable={wres}')
+                break
+            }
+        }
+
+        (expr-max == 0) -> {
+            disp.set-align(core.A-RIGHT)
+        }
+        (expr-max != 0) -> {
+            disp.set-align(core.A-LEFT)
+        }
+        disp.set-text(expr-view)
+        res-color = COL-TEXT
+        (err != 0) -> {
+            res-color = COL-WARN
+        }
+        res-lbl.set-color(res-color)
+        (res-max == 0) -> {
+            res-lbl.set-align(core.A-RIGHT)
+        }
+        (res-max != 0) -> {
+            res-lbl.set-align(core.A-LEFT)
+        }
+        res-lbl.set-text(res-view)
+
+        ; 状态提示只写到标题栏（app-frame 里统一推到真窗口）
+        core.we-set-title(we.h, title-of(status-text))
+
+        ; ---- 布局 -> 摊平 -> 上屏 ----
+        no-scene.cs-layout(root, 0, 0, app.app-win-wf(), app.app-win-hf())
+        no-scene.cs-clear()
+        no-scene.cs-paint(root)
+        app.app-frame()
+        app.app-delay(16)
+
+        (app.app-quit()) -> {
+            break
+        }
+        (app.app-should-quit()) -> {
+            break
+        }
+    }
+}
+
+app.app-shutdown()
+print('bye')

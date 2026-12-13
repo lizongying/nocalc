@@ -1,0 +1,149 @@
+; 顺序计算器核心：没有运算符优先级，每按一次运算符就把左侧算式整体括起来。
+; 本模块只做纯计算 / 字符串拼接，界面状态留在 main.no 的顶层变量里。
+
+OP-ADD = 1
+OP-SUB = 2
+OP-MUL = 3
+OP-DIV = 4
+
+op-symbol = (op i64) (s str) {
+    s = '+'
+    (op == OP-SUB) -> {
+        s = '-'
+    }
+    (op == OP-MUL) -> {
+        s = '×'
+    }
+    (op == OP-DIV) -> {
+        s = '÷'
+    }
+}
+
+; 二元运算：顺序求值时 acc 已经含左侧全部结果，b 是刚输入的数。
+calc-apply = (a f64, op i64, b f64) (r f64, ok bool) {
+    ok = true
+    r = a + b
+    (op == OP-SUB) -> {
+        r = a - b
+    }
+    (op == OP-MUL) -> {
+        r = a * b
+    }
+    (op == OP-DIV) -> {
+        (b == 0.0) -> {
+            ok = false
+            r = 0.0
+        }
+        (b != 0.0) -> {
+            r = a / b
+        }
+    }
+}
+
+; × ÷ 比 + - 优先级高。顺序求值时左侧已经按从左到右结算过，所以只有
+; 「左侧顶层是 + / -，当前运算符是 × / ÷」这一种组合，写下来会和普通优先级
+; 的读法不一致，必须给左侧加括号。同级组合（如 2 × 3 ÷ 4）和「左侧已是
+; × ÷ 再接 + -」都符合普通优先级，不加括号。
+calc-needs-parens = (left-op i64, op i64) (yes bool) {
+    yes = false
+    (left-op == OP-ADD || left-op == OP-SUB) -> {
+        (op == OP-MUL || op == OP-DIV) -> {
+            yes = true
+        }
+    }
+}
+
+; 左侧算式的渲染：只在优先级有歧义时套括号。
+calc-left = (left str, left-op i64, op i64) (s str) {
+    wrap = calc-needs-parens(left-op, op)
+    (wrap) -> {
+        s = '('
+        s.push-str(left)
+        s.push-str(')')
+    }
+    (! wrap) -> {
+        s = left.copy()
+    }
+}
+
+; 右操作数的渲染：负数加括号，避免出现「- -」。
+calc-operand = (right str) (s str) {
+    (right.starts-with('-')) -> {
+        s = '('
+        s.push-str(right)
+        s.push-str(')')
+    }
+    (right.starts-with('-') == false) -> {
+        s = right.copy()
+    }
+}
+
+; 把一次运算渲染成算式：left op right。
+calc-combine = (left str, left-op i64, op i64, right str) (s str) {
+    s = calc-left(left, left-op, op)
+    s.push-str(' ')
+    s.push-str(op-symbol(op))
+    s.push-str(' ')
+    rs = calc-operand(right)
+    s.push-str(rs)
+}
+
+; 只挂了运算符、右操作数还没输入时的显示：left op。
+calc-pending = (left str, left-op i64, op i64) (s str) {
+    s = calc-left(left, left-op, op)
+    s.push-str(' ')
+    s.push-str(op-symbol(op))
+}
+
+; 显示/复制统一走这里：先四舍五入到 12 位小数再转字符串，
+; 避免 0.1 + 0.2 变成 0.30000000000000004。
+calc-num = (v f64) (s str) {
+    scaled = v * 1000000000000.0
+    rounded = scaled.round() / 1000000000000.0
+    s = rounded.to-str()
+}
+
+; 数字键：初始 0 被替换；限制长度避免显示溢出。
+calc-append-digit = (cur str, d str) (s str) {
+    s = cur.copy()
+    minus = s.starts-with('-')
+    (s == '0' || s == '-0') -> {
+        s.clear()
+        (minus) -> {
+            s.push-str('-')
+        }
+    }
+    (s.len() < 15) -> {
+        s.push-str(d)
+    }
+}
+
+calc-append-dot = (cur str) (s str) {
+    s = cur.copy()
+    (s.contains('.') == false) -> {
+        s.push-str('.')
+    }
+}
+
+calc-negate = (cur str) (s str) {
+    (cur.starts-with('-')) -> {
+        s = cur.slice(1, cur.len())
+    }
+    (cur.starts-with('-') == false) -> {
+        s = '-'
+        s.push-str(cur)
+    }
+}
+
+calc-backspace = (cur str) (s str) {
+    n = cur.len()
+    (n <= 1) -> {
+        s = '0'
+    }
+    (n > 1) -> {
+        s = cur.slice(0, n - 1)
+        (s == '-') -> {
+            s = '0'
+        }
+    }
+}
