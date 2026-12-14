@@ -23,7 +23,7 @@ jobs:
       # 固定编译器版本：与 package.noml / release.yml 对齐，保证可复现。
       - uses: ./.github/actions/setup-nolang
         with:
-          version: v0.4.60
+          version: v0.4.67
 
       # nocalc 的 .workspace.noml 指向同级 noui 源码；CI 里 checkout 到 noui-src
       # 并改写覆盖文件，让 no 解析 noui 模块 + 拿到 C shim 源码。

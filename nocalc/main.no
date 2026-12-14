@@ -8,7 +8,8 @@
 ;
 ; 展示区两行都是「右对齐文本 + 右端透明底复制图标」：上面是算式，
 ; 下面是带「= 」的结果，两行的文本右边界落在同一条竖线上；
-; 点图标即可复制（上：算式，下：结果），也可以按 Ctrl/Cmd+C 复制结果。
+; 点图标即可复制（上：算式，下：结果），双击对应的展示行也能复制，
+; 也可以按 Ctrl/Cmd+C 复制结果（双击走 noui 事件 26）。
 ; 顶排三个清除键：全清（全归零）、清除（每次清掉一个 token：右操作数 → 运算符 → 左操作数）、
 ; 清尾（每次退一格：右操作数末位 → 运算符 → 左操作数末位）；到达完成态后继续按也逐格回退，
 ; 不会一次清到头。底排 ± 紧挨 =，不再有复制键。
@@ -561,6 +562,18 @@ ok = app.app-init(TITLE-BASE)
         app.app-event-push((61 << 8) | 4)
     }
 
+    ; 13：2+3= 后双击结果行文字（noui 事件 26），剪贴板应为 5。
+    ; 双击点取结果行文字中心：x=(ROOT-PAD + TXT-W/2)/100，y 同结果行中心。
+    (SELFTEST == 13) -> {
+        app.app-event-push((50 << 8) | 4)
+        app.app-event-push((43 << 8) | 4)
+        app.app-event-push((51 << 8) | 4)
+        app.app-event-push((61 << 8) | 4)
+        db-x = (ROOT-PAD + TXT-W / 2) / 100
+        db-y = (ROOT-PAD + EXPR-H + ROOT-GAP + RES-H / 2) / 100
+        app.app-event-push(26 | (db-x << 8) | (db-y << 32))
+    }
+
     ; ========================================================================
     ; 主循环
     ; ========================================================================
@@ -670,6 +683,24 @@ ok = app.app-init(TITLE-BASE)
                         drag-kind = 2
                         drag-start = res-scroll
                     }
+                }
+            }
+        }
+
+        ; ---- 左键双击（noui 事件 26）：直接复制命中的展示行 ----
+        ; 双击结果行 / 结果复制图 -> 复制结果；双击算式行 / 算式复制图 -> 复制算式。
+        ; 第二下按下被 shim 改成 26（取代 LDOWN），所以不会启动拖拽；抬起照常清 drag。
+        (t == 26) -> {
+            px = app.fx(mx)
+            py = app.fx(my)
+            hit = no-scene.cs-hit(root, px, py)
+            (hit >= 0) -> {
+                k = core.no-key(hit)
+                (k == K-COPY || hit == res-row || hit == res-lbl.h) -> {
+                    copy-req = 1
+                }
+                (k == K-COPYEXPR || hit == expr-row || hit == disp.h) -> {
+                    copy-req = 2
                 }
             }
         }

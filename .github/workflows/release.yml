@@ -51,7 +51,7 @@ jobs:
 
       - uses: ./.github/actions/setup-nolang
         with:
-          version: v0.4.60
+          version: v0.4.67
 
       - name: Install LLVM + SDL3 + TTF + zig + cmake
         run: brew install llvm sdl3 sdl3_ttf zig cmake

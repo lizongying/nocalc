@@ -13,7 +13,7 @@
     'noui:v0.1.13@github.com/lizongying/nolang',
   ]
   compiler: {
-    version: 'v0.4.60'
+    version: 'v0.4.67'
   }
   category: 'gui'
   ignore: []

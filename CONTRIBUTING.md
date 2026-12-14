@@ -128,7 +128,7 @@ nocalc 是 GUI（noui + SDL3/SDL3_ttf + C shim），不是纯 Nolang 程序，�
   nocalc 始终走软件后端（GPU 不执行），GPU shim 用空桩满足链接（符号下划线按
   Mach-O/ELF/COFF 区分）。产物含 6 平台二进制 + Windows 运行时 DLL + AST 包 + checksums。
 
-两个 workflow 都固定编译器 `v0.4.60`、noui `v0.1.13`，与 `package.noml` 对齐，
+两个 workflow 都固定编译器 `v0.4.67`、noui `v0.1.13`，与 `package.noml` 对齐，
 保证同一 tag 的产物可复现。`build-cross.sh` 也可本地手动跑：
 
 ```sh
