@@ -110,13 +110,25 @@ fetch_zlib_src() {
 make_zig_wrappers() {
     local name="$1" target="$2" system="$3" processor="$4"
     local dir="$WORK/$name"; mkdir -p "$dir/bin"
+    # cmake_llvm_rc 预处理器会传一个单独的 "--"，zig/clang 不认，统一丢弃
+    # （Windows 从源码静态编 SDL_ttf 的 vendored freetype 需要 RC 编译器）。
     cat > "$dir/bin/cc" <<EOF
 #!/bin/sh
-exec "$ZIG" cc --target=$target "\$@"
+args=""
+for a in "\$@"; do
+  [ "\$a" = "--" ] && continue
+  args="\$args \"\$a\""
+done
+eval exec "$ZIG" cc --target=$target \$args
 EOF
     cat > "$dir/bin/cxx" <<EOF
 #!/bin/sh
-exec "$ZIG" c++ --target=$target "\$@"
+args=""
+for a in "\$@"; do
+  [ "\$a" = "--" ] && continue
+  args="\$args \"\$a\""
+done
+eval exec "$ZIG" c++ --target=$target \$args
 EOF
     cat > "$dir/bin/ar" <<EOF
 #!/bin/sh
@@ -250,7 +262,8 @@ build_linux() {
     file "$out"
 }
 
-# ── Windows（amd64 / arm64）：预编译库 + zig 交叉 shim ──────────────────────
+# ── Windows（amd64 / arm64）：源码静态编 SDL3/SDL_ttf/zlib 全部链进 exe ───
+# 与 noview 对齐：不再用官方预编译 import 库 + 随包 DLL，单文件 exe 即全部产物。
 build_windows() {
     local arch="$1" target system processor
     case "$arch" in
@@ -262,64 +275,44 @@ build_windows() {
     make_zig_wrappers "windows-$arch" "$target" "$system" "$processor"
     local B="$WORK/windows-$arch" TC="$WORK/windows-$arch/toolchain.cmake"
     mkdir -p "$B/libs"
-    local SDL3_INC SDL3_LIB TTF_INC TTF_LIB SDL3_A TTF_A
-    if [ "$arch" = amd64 ]; then
-        mkdir -p "$B/sdl3" "$B/ttf"
-        if [ ! -f "$B/sdl3/x86_64-w64-mingw32/include/SDL3/SDL.h" ]; then
-            curl -fsSL -o "$B/sdl3.tar.gz" \
-                "https://github.com/libsdl-org/SDL/releases/download/$SDL3_TAG/SDL3-devel-${SDL3_TAG#release-}-mingw.tar.gz"
-            tar xzf "$B/sdl3.tar.gz" -C "$B/sdl3" --strip-components=1
-        fi
-        if [ ! -f "$B/ttf/x86_64-w64-mingw32/include/SDL3_ttf/SDL_ttf.h" ]; then
-            curl -fsSL -o "$B/ttf.tar.gz" \
-                "https://github.com/libsdl-org/SDL_ttf/releases/download/$SDLTTF_TAG/SDL3_ttf-devel-${SDLTTF_TAG#release-}-mingw.tar.gz"
-            tar xzf "$B/ttf.tar.gz" -C "$B/ttf" --strip-components=1
-        fi
-        local SDL3_H TTF_H
-        SDL3_H=$(find "$B/sdl3" -type f -name SDL.h -path '*x86_64*' | head -1)
-        TTF_H=$(find "$B/ttf" -type f -name SDL_ttf.h -path '*x86_64*' | head -1)
-        SDL3_A=$(find "$B/sdl3" -type f -name 'libSDL3.dll.a' -path '*x86_64*' | head -1)
-        TTF_A=$(find "$B/ttf" -type f -name 'libSDL3_ttf.dll.a' -path '*x86_64*' | head -1)
-        [ -n "$SDL3_H" ] && [ -n "$TTF_H" ] && [ -n "$SDL3_A" ] && [ -n "$TTF_A" ] \
-            || { echo "[cross] 未找到 mingw x86_64 头/库" >&2; exit 1; }
-        SDL3_INC=$(dirname "$(dirname "$SDL3_H")")
-        TTF_INC=$(dirname "$(dirname "$TTF_H")")
-        SDL3_LIB=$(dirname "$SDL3_A"); TTF_LIB=$(dirname "$TTF_A")
-    else
-        mkdir -p "$B/sdl3" "$B/ttf"
-        if [ ! -f "$B/sdl3/SDL3-3.4.20/include/SDL3/SDL.h" ]; then
-            curl -fsSL -o "$B/sdl3.zip" \
-                "https://github.com/libsdl-org/SDL/releases/download/$SDL3_TAG/SDL3-devel-${SDL3_TAG#release-}-VC.zip"
-            unzip -q -o "$B/sdl3.zip" -d "$B/sdl3"
-        fi
-        if [ ! -f "$B/ttf/SDL3_ttf-3.2.2/include/SDL3_ttf/SDL_ttf.h" ]; then
-            curl -fsSL -o "$B/ttf.zip" \
-                "https://github.com/libsdl-org/SDL_ttf/releases/download/$SDLTTF_TAG/SDL3_ttf-devel-${SDLTTF_TAG#release-}-VC.zip"
-            unzip -q -o "$B/ttf.zip" -d "$B/ttf"
-        fi
-        SDL3_INC="$B/sdl3/SDL3-3.4.20/include"; TTF_INC="$B/ttf/SDL3_ttf-3.2.2/include"
-        SDL3_LIB="$B/sdl3/SDL3-3.4.20/lib/arm64"; TTF_LIB="$B/ttf/SDL3_ttf-3.2.2/lib/arm64"
-        SDL3_A="$SDL3_LIB/SDL3.lib"; TTF_A="$TTF_LIB/SDL3_ttf.lib"
-        [ -f "$SDL3_A" ] && [ -f "$TTF_A" ] || { echo "[cross] 未找到 VC.zip arm64 库" >&2; exit 1; }
-    fi
-    cp "$SDL3_A" "$B/libs/libSDL3.a"
-    cp "$TTF_A" "$B/libs/libSDL3_ttf.a"
-    cp "$SDL3_LIB/../bin/SDL3.dll" "$DIST/SDL3-windows-$arch.dll" 2>/dev/null \
-        || cp "$SDL3_LIB/SDL3.dll" "$DIST/SDL3-windows-$arch.dll"
-    cp "$TTF_LIB/../bin/SDL3_ttf.dll" "$DIST/SDL3_ttf-windows-$arch.dll" 2>/dev/null \
-        || cp "$TTF_LIB/SDL3_ttf.dll" "$DIST/SDL3_ttf-windows-$arch.dll"
 
-    fetch_zlib_src
-    cmake -S "$WORK/zlib-src" -B "$B/zlib-build" -DCMAKE_TOOLCHAIN_FILE="$TC" \
-        -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null
-    cmake --build "$B/zlib-build" --target zlibstatic -j4 >/dev/null
-    [ -f "$B/zlib-build/libzlibstatic.a" ] && cp "$B/zlib-build/libzlibstatic.a" "$B/zlib-build/libz.a"
+    # SDL3 / SDL_ttf / zlib 全部从源码静态编译，直接链进 exe ——
+    # 不使用官方预编译 import 库（那会要求随包发布 SDL3*.dll）。
+    fetch_sdl3_src; fetch_sdlttf_src; fetch_zlib_src
+    # freetype 会编译 ftver.rc；交叉环境没有 windres，用 brew llvm 的 llvm-rc。
+    local RC="/opt/homebrew/opt/llvm/bin/llvm-rc"
+    [ -x "$RC" ] || RC="$(command -v llvm-rc || true)"
+    [ -n "$RC" ] || { echo "[cross] 缺少 RC 编译器 llvm-rc" >&2; exit 1; }
+    # freetype 的 enable_language(RC) 会把探测结果写进 CMakeRCCompiler.cmake，
+    # 残留缓存会让 CMAKE_RC_COMPILER 失效（仍用 windres）。清掉重配。
+    rm -rf "$B/sdl3-build" "$B/ttf-build" "$B/zlib-build"
+    say "源码静态编 SDL3 / SDL_ttf / zlib（链进 exe，不发布 DLL）"
+    build_sdl_stack "$B" "$TC" -DCMAKE_TOOLCHAIN_FILE="$TC" -DCMAKE_RC_COMPILER="$RC"
+    cp "$B/sdl3-build/libSDL3.a" "$B/libs/libSDL3.a"
+    cp "$B/ttf-build/libSDL3_ttf.a" "$B/libs/libSDL3_ttf.a"
 
     say "编 noui shim + GPU 空桩 (windows/$arch)"
-    build_shim "$B" "$ZIG cc --target=$target" "$SDL3_INC" "$TTF_INC" "$WORK/zlib-src"
+    build_shim "$B" "$ZIG cc --target=$target" \
+        "$WORK/sdl3-src/include" "$WORK/sdlttf-src/include" "$WORK/zlib-src"
     make_gpu_stub "$B/libs/libnoui-gpu-shim.a" "$ZIG cc --target=$target" 0 "$ZIG ar rcs"
 
-    make_no_ccwrap_zig "$B/ccwrap" "$target" "$B/libs" "$B/zlib-build"
+    # no build 的 cc wrapper：注入 -L 库路径 + 过滤 "-x ir"。静态链 SDL3 需要
+    # 一批 Win32 系统库；放在参数之后保证链接顺序。
+    cat > "$B/ccwrap" <<EOF
+#!/bin/sh
+args=""; prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-x" ] && [ "\$a" = "ir" ]; then prev=""; continue; fi
+  if [ "\$a" = "-x" ]; then prev="-x"; continue; fi
+  prev=""; args="\$args \"\$a\""
+done
+eval exec "$ZIG" cc --target=$target -L"$B/libs" -L"$B/zlib-build" \\
+  -L"$B/sdl3-build" -L"$B/ttf-build" \\
+  -L"$B/ttf-build/external/freetype" -L"$B/ttf-build/external/harfbuzz" \\
+  \$args -lwinmm -lgdi32 -luser32 -lole32 -loleaut32 -lshell32 \\
+  -ladvapi32 -luuid -lrpcrt4 -lversion -limm32 -lsetupapi -lbcrypt
+EOF
+    chmod +x "$B/ccwrap"
     local out="$DIST/$(out_name "windows-$arch")"
     build_nocalc "$B/ccwrap" "$target" "$out"
     # Windows 链接器会顺带产出 .pdb。对齐 noview / nolang build-nolang action
@@ -327,6 +320,9 @@ build_windows() {
     if [ "${WINDOWS_PDB:-false}" != "true" ]; then
         rm -f "$DIST"/*.pdb
     fi
+    # SDL3/SDL_ttf 已静态链入 exe，清掉旧版残留在 dist 的运行时 DLL，
+    # 避免被误当成产物上传。
+    rm -f "$DIST"/SDL3-windows-*.dll "$DIST"/SDL3_ttf-windows-*.dll
     file "$out"
 }
 
