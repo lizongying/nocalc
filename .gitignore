@@ -26,8 +26,7 @@ Thumbs.db
 .codex/
 
 # Local agent notes
-.agents/plans/
-.agents/specs/
+.agents
 
 # Scratch space (see tmp/README.md — ignored, never a source of truth)
 tmp/
