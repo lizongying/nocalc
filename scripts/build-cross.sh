@@ -11,6 +11,9 @@
 #      ELF/COFF 不带。
 #   2) no build 在 workspace 根执行：main.no 的 #{embed} 路径相对 workspace 根，
 #      且依赖经 NOUI_DIR 指向的本地 noui 包（其 package.noml 声明 link-libs）。
+#   3) 产物名统一为 nocalc-<os>-<arch>-v<ver>（对齐 noview/notools/noui）：
+#      v 前缀在 out_name() 里加，release.yml 只复制不再追加版本号；Windows
+#      链接器顺带产出的 .pdb 默认删除，不随发布上传（WINDOWS_PDB=true 可保留）。
 #
 # 依赖：zig / cmake / python3 / curl / git（CI 由 release.yml 安装）。
 #
@@ -62,6 +65,17 @@ MAC_FRAMEWORKS="-Wl,-framework,CoreMedia -Wl,-framework,CoreVideo -Wl,-framework
 
 mkdir -p "$WORK" "$DIST"
 say() { echo "[cross] $*"; }
+
+# 发布资产命名：nocalc-<os>-<arch>-v<ver>[.exe]（ noview/notools/noui 的
+# nohub 约定：no install 按 <tool>-<os>-<arch>-<version> 找资产，version = tag）。
+# VER 传纯数字（如 0.1.3），v 前缀只在这里加一次，CI staging 只复制不追加。
+out_name() {
+    case "$1" in
+        windows-amd64|windows-arm64) echo "nocalc-$1-v$VER.exe" ;;
+        *)                           echo "nocalc-$1-v$VER" ;;
+    esac
+}
+
 need() { command -v "$1" >/dev/null 2>&1 || { echo "[cross] 缺少工具: $1" >&2; exit 1; }; }
 need curl; need git; need cmake; need python3; need "$ZIG"
 "$ZIG" version
@@ -231,8 +245,9 @@ build_linux() {
     make_no_ccwrap_zig "$B/ccwrap" "$target" \
         "$B/libs" "$B/sdl3-build" "$B/ttf-build" \
         "$B/ttf-build/external/freetype" "$B/ttf-build/external/harfbuzz" "$B/zlib-build"
-    build_nocalc "$B/ccwrap" "$target" "$DIST/nocalc-linux-$arch-$VER"
-    file "$DIST/nocalc-linux-$arch-$VER"
+    local out="$DIST/$(out_name "linux-$arch")"
+    build_nocalc "$B/ccwrap" "$target" "$out"
+    file "$out"
 }
 
 # ── Windows（amd64 / arm64）：预编译库 + zig 交叉 shim ──────────────────────
@@ -305,8 +320,14 @@ build_windows() {
     make_gpu_stub "$B/libs/libnoui-gpu-shim.a" "$ZIG cc --target=$target" 0 "$ZIG ar rcs"
 
     make_no_ccwrap_zig "$B/ccwrap" "$target" "$B/libs" "$B/zlib-build"
-    build_nocalc "$B/ccwrap" "$target" "$DIST/nocalc-windows-$arch-$VER.exe"
-    file "$DIST/nocalc-windows-$arch-$VER.exe"
+    local out="$DIST/$(out_name "windows-$arch")"
+    build_nocalc "$B/ccwrap" "$target" "$out"
+    # Windows 链接器会顺带产出 .pdb。对齐 noview / nolang build-nolang action
+    # 的 windows-pdb=false 语义：默认不发布调试符号，WINDOWS_PDB=true 才保留。
+    if [ "${WINDOWS_PDB:-false}" != "true" ]; then
+        rm -f "$DIST"/*.pdb
+    fi
+    file "$out"
 }
 
 # ── macOS arm64：原生 clang + brew SDL3 动态库 ─────────────────────────────
@@ -332,8 +353,9 @@ exec "$LLVM_PREFIX/bin/clang" \\
   "\$@"
 EOF
     chmod +x "$B/ccwrap"
-    ( cd "$W" && NOUI_DIR="$NOUI_DIR" no build -cc "$B/ccwrap" -o "$DIST/nocalc-darwin-arm64-$VER" nocalc )
-    file "$DIST/nocalc-darwin-arm64-$VER"
+    local out="$DIST/$(out_name darwin-arm64)"
+    ( cd "$W" && NOUI_DIR="$NOUI_DIR" no build -cc "$B/ccwrap" -o "$out" nocalc )
+    file "$out"
 }
 
 # ── macOS amd64：Apple clang -arch x86_64 + 源码静态库 ─────────────────────
@@ -363,9 +385,10 @@ exec /usr/bin/clang -arch x86_64 \\
   "\$@" $MAC_FRAMEWORKS
 EOF
     chmod +x "$B/ccwrap"
+    local out="$DIST/$(out_name darwin-amd64)"
     ( cd "$W" && NOUI_DIR="$NOUI_DIR" no build -cc "$B/ccwrap" -target x86_64-macos-gnu \
-        -o "$DIST/nocalc-darwin-amd64-$VER" nocalc )
-    file "$DIST/nocalc-darwin-amd64-$VER"
+        -o "$out" nocalc )
+    file "$out"
 }
 
 usage() {

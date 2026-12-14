@@ -6,7 +6,9 @@ name: Release
 #   - macOS runner 原生编 darwin/arm64，其余 5 平台用 zig 交叉
 #   - SDL3/SDL3_ttf/zlib 交叉静态库 + noui C shim，GPU shim 用空桩
 #     （nocalc 走软件后端，GPU 函数不执行，空桩只为满足链接）
-# 产物：6 平台二进制 + Windows 运行时 DLL + nocalc-ast.zip + checksums。
+# 产物名 nocalc-<os>-<arch>-v<ver>（v 由 build-cross.sh 的 out_name 加，
+# staging 只复制不再追加）；6 平台二进制 + Windows 运行时 DLL +
+# nocalc-ast.zip + checksums。pdb 不发布，旧命名/pdb 资产由清理步骤删除。
 # tag push 或 workflow_dispatch（可指定 tag 补发）都走这里。
 on:
   push:
@@ -95,20 +97,20 @@ jobs:
           ./scripts/build-cross.sh "$VER" all
           ls -lh dist
 
-      - name: Stage versioned assets and checksums
+      - name: Stage assets and checksums
         shell: bash
-        env:
-          VER: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist-release
           shopt -s nullglob
+          # build-cross.sh 已按 nocalc-<os>-<arch>-v<ver>[.exe] 命名，这里只复制，
+          # 不再追加版本号（否则会出现 -0.1.3-v0.1.3 这种双版本）。
           for f in dist/nocalc-*; do
             case "$f" in
-              # <tool>-ast.zip 的名字是 no add 的下载地址约定，不能加版本号。
-              *-ast.zip) cp "$f" dist-release/ ;;
-              *.exe)     base=${f##*/}; cp "$f" "dist-release/${base%.exe}-v${VER}.exe" ;;
-              *)         base=${f##*/}; cp "$f" "dist-release/${base}-v${VER}" ;;
+              # <tool>-ast.zip 的名字是 no add 的下载地址约定，不带版本号。
+              # Windows 链接器顺带产出的 .pdb 调试符号不发布。
+              *.pdb)     continue ;;
+              *)         cp "$f" dist-release/ ;;
             esac
           done
           # Windows 运行时 DLL 按架构附带，供用户放到 exe 旁。
@@ -117,6 +119,47 @@ jobs:
           ls -lh
           shasum -a 256 * > checksums-sha256.txt
           cat checksums-sha256.txt
+
+      - name: 清理现存 release 的过期资产（旧命名 / pdb）
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          # 同一 tag 重复发布会合并资产：上一版残留（双版本号命名、pdb、
+          # 旧 DLL）会留在列表里。发布前把现存 release 中这些名字删掉。
+          # release 不存在时跳过；任何失败都不阻断发布——最坏是旧资产残留。
+          set -uo pipefail
+          api() {
+            curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" "$@"
+          }
+          rels=""
+          for i in 1 2 3 4 5; do
+            if rels=$(api "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100"); then
+              break
+            fi
+            echo "列出 releases 失败（第 $i 次），5s 后重试"
+            sleep 5
+          done
+          [ -n "$rels" ] || { echo "列不出 releases，跳过清理"; exit 0; }
+          printf '%s' "$rels" | jq -r --arg t "$TAG" '.[] | select(.tag_name == $t) | .id' | while read -r rid; do
+            [ -n "$rid" ] || continue
+            assets=$(api "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${rid}/assets") || {
+              echo "读取 release ${rid} 的资产失败，跳过"
+              continue
+            }
+            printf '%s' "$assets" | jq -r '.[] | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r id name; do
+              case "$name" in
+                *.pdb|nocalc-darwin-amd64-0.*|nocalc-darwin-arm64-0.*|nocalc-linux-amd64-0.*|nocalc-linux-arm64-0.*|nocalc-windows-amd64-0.*|nocalc-windows-arm64-0.*)
+                  echo "删除过期资产: $name"
+                  api -X DELETE "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${id}" \
+                    >/dev/null || echo "删除失败: $name"
+                  ;;
+              esac
+            done
+          done
 
       - name: Upload assets
         uses: actions/upload-artifact@v7
